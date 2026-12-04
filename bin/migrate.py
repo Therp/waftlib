@@ -1269,7 +1269,8 @@ def run_migration(start_version, target_version):
         )
     )
 
-    logging.info("Backing up mail server and defusing database...")
+    if not defusing_disabled():
+        logging.info("Backing up mail server and defusing database...")
     backup_mail_server_info()
     defuse_database()
 
