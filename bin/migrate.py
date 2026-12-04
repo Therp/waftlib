@@ -45,7 +45,13 @@ Parameters
 --open-upgrade-disabled
 -o          Disable the open-upgrade builds and upgrades.
 --production
--p          Run the migration for production purposes.
+-p          Run the migration for production purposes: the enterprise upgrade
+            is requested as a production upgrade (Odoo neutralizes test
+            upgrades), the database is not defused (implies --no-defuse) and
+            hooks marked "X-Mode: test" are skipped. Hooks can check the
+            MIGRATION_MODE environment variable ("production" or "test").
+--no-defuse Don't defuse the database (don't disable crons, outgoing and
+            incoming mail servers). Also MIGRATION_NO_DEFUSE=true.
 -r          Rebuild all builds before running the migration.
 --reset-progress VERSION[:openupgrade]
             Don't take into account the progress that is specified with this
@@ -122,8 +128,15 @@ def available_build_versions(start_version):
     return [str(x) + ".0" for x in range(floor(float(start_version)), end_version + 1)]
 
 
+def defusing_disabled():
+    """No defusing with --no-defuse / MIGRATION_NO_DEFUSE, nor in production."""
+    return params.get("no-defuse") or params.get("production")
+
+
 def backup_mail_server_info():
     """Back up the mail server tables in the database."""
+    if defusing_disabled():
+        return
     queries = [
         (
             """
@@ -176,6 +189,11 @@ def check_modules_installed(modules: str):
     return True
 
 
+def migration_mode():
+    """ "production" with --production, "test" otherwise."""
+    return "production" if params.get("production") else "test"
+
+
 def check_script_support(filename, version):
     """
     Check wether the specified script is supported.
@@ -199,6 +217,18 @@ def check_script_support(filename, version):
             elif comment.startswith("X-Modules:"):
                 modules = comment[10:].split()
                 if not check_modules_installed(modules):
+                    return False
+            elif comment.startswith("X-Mode:"):
+                # "X-Mode: test" or "X-Mode: production": only run the
+                # script in that mode (see --production).
+                modes = comment[7:].split()
+                if migration_mode() not in modes:
+                    logging.info(
+                        "Skipping %s (X-Mode: %s, running in %s mode)",
+                        filename,
+                        " ".join(modes),
+                        migration_mode(),
+                    )
                     return False
 
     return True
@@ -360,6 +390,9 @@ def defuse_database():
     This is to prevent the things from running that we don't
     want to have running.
     """
+    if defusing_disabled():
+        logging.info("Not defusing the database (production / --no-defuse).")
+        return
     queries = [
         ("UPDATE fetchmail_server SET active = FALSE, server = 'f'", False),
         ("UPDATE ir_cron SET active = FALSE", True),
@@ -431,6 +464,7 @@ def load_defaults(parameters):
         "MIGRATION_ENTERPRISE_JUMP_TO", ENTERPRISE_MINIMUM_TARGET
     )
     no_backups = is_environ_bool_true("MIGRATION_NO_BACKUPS")
+    no_defuse = is_environ_bool_true("MIGRATION_NO_DEFUSE")
     return {
         **{
             "enterprise-autotrust-ssh": False,
@@ -439,6 +473,7 @@ def load_defaults(parameters):
             "enterprise-jump-to": minimum_target,
             "help": False,
             "no-backups": no_backups,
+            "no-defuse": no_defuse,
             "open-upgrade-disabled": open_upgrade_disabled,
             "post-jump": False,
             "production": False,
@@ -628,6 +663,7 @@ def parse_arguments():
                 "open-upgrade-disabled",
                 "enterprise-jump-to=",
                 "post-jump",
+                "no-defuse",
             ],
         )
     except getopt.GetoptError as err:
@@ -665,6 +701,8 @@ def parse_arguments():
             arguments["enterprise-jump-to"] = value
         if arg == "--post-jump":
             arguments["post-jump"] = True
+        if arg == "--no-defuse":
+            arguments["no-defuse"] = True
     return arguments
 
 
@@ -1123,7 +1161,7 @@ def run_enterprise_upgrade(version: str):
     logfile = open(log_filepath, "r")
     logfile.seek(0, io.SEEK_END)
     # tty = open('/dev/tty', 'r')
-    mode = "production" if params["production"] else "test"
+    mode = migration_mode()
     while not done:
         if attempts == 10:
             raise Exception("Enterprise upgrade failed, too many attempts.")
@@ -1739,6 +1777,8 @@ def main():
         if not verify_params():
             return 1
         setup_logging()
+        # Let .sh and .py hooks know whether this is a production run.
+        os.environ["MIGRATION_MODE"] = migration_mode()
 
         if params["rebuild"]:
             logging.info("Rebuilding sources...")
